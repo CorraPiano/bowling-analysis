@@ -6,6 +6,7 @@ from lane_detection.Bottom_Line_Detection import (
     get_edges,
     get_lines_pht,
 )
+from utility.Parallel import map_frames
 
 """ select the point at the center (x) of the frame on the line"""
 
@@ -105,12 +106,10 @@ def select_closest_lines(lines, horizontal_line, center, null_line=None):
 def filter_lines(
     lines_p, horizontal_line, image_center, frame_height, tolerance_angle=20
 ):
-    # Calculate the homogeneous coordinates of the horizontal line
-    x1, y1, x2, y2 = horizontal_line
-    horizontal_line_homogeneous = np.cross([x1, y1, 1], [x2, y2, 1])
-    horizontal_line_homogeneous = (
-        horizontal_line_homogeneous / horizontal_line_homogeneous[0]
-    )
+    # Slope and intercept of the horizontal line
+    hx1, hy1, hx2, hy2 = horizontal_line
+    slope = (hy2 - hy1) / (hx2 - hx1)
+    intercept = hy1 - slope * hx1
 
     # Filter out lines that are 'quite horizontal' with a tolerance of 20 degrees
     filtered_lines = []
@@ -123,13 +122,7 @@ def filter_lines(
                 y_min = min(y1, y2)
                 x_max = x1 if y_max == y1 else x2
                 # Filter the lines that have both endpoints over the horizontal line
-                if (
-                    x_max
-                    + y_max * horizontal_line_homogeneous[1]
-                    + horizontal_line_homogeneous[2]
-                    > 0
-                    and y_min > frame_height / 4
-                ):  # se a*x + b*y + c > 0 allora il punto è sopra la linea
+                if y_max < slope * x_max + intercept and y_min > frame_height / 4:
                     filtered_lines.append(line)
 
     # define the null line
@@ -174,32 +167,11 @@ def compute_lateral_lines(frame, horizontal_line):
 
 
 def get_lateral_lines(cap, bottom_lines):
-    # Reset the video to the beginning
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    # Loop through each frame in the video
-    frame_index = 0
-    left_lines = []
-    right_lines = []
-    while frame_index < len(bottom_lines):
-        ret, video_frame = cap.read()
-        if not ret:
-            print(
-                "Failed to read the frame at iteration (Lateral lines detection)",
-                frame_index,
-            )
-            break
-
-        # Compute the three lines in the frame
-        left_line, right_line = compute_lateral_lines(
-            video_frame, bottom_lines[frame_index]
-        )
-
-        # Append the lines to the lists
-        left_lines.append(left_line[0])
-        right_lines.append(right_line[0])
-
-        # Increment the frame index
-        frame_index += 1
-
+    lines = map_frames(
+        cap,
+        lambda i, frame: compute_lateral_lines(frame, bottom_lines[i]),
+        max_frames=len(bottom_lines),
+    )
+    left_lines = [left[0] for left, _ in lines]
+    right_lines = [right[0] for _, right in lines]
     return left_lines, right_lines

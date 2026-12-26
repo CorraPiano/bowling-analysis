@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import RANSACRegressor, LinearRegression
 
+from ball_detection.Refinement import refine_ball_positions
+
 
 # ==============================================================================
 #                              AUXILIARY FUNCTIONS
@@ -91,10 +93,15 @@ def delete_outliers(df, processed_df):
 # ==============================================================================
 
 
-def process_data(input_csv: str, output_csv: str):
+def process_data(input_video: str, input_points: str, input_csv: str, output_csv: str):
     """
-    Process the radius data from the input CSV file and save the cleaned data to the output CSV file.
+    Turn the Hough detections into a clean ball track. The detections are refined on the
+    video; only if the ball cannot be followed they are just filtered by radius.
     """
+    if refine_ball_positions(input_video, input_points, input_csv, output_csv):
+        return
+
+    print("Ball tracking failed, keeping the raw detections.")
     df = pd.read_csv(input_csv)
     processed_df = process_radius(
         df, median_window=21, quantile_baseline=0.05, ransac_threshold=0.4

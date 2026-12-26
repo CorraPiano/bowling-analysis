@@ -37,6 +37,7 @@ from spin.Post_processing import spin_post_processing
 from spin.Video_creation import spin_video_creation
 
 from utility.Final_video_creation import create_final_video
+from utility.Normalize_video import normalize_video
 
 
 # ─── Global variables ─────────────────────────────────────────────────────────────
@@ -138,7 +139,9 @@ def run_lane_detection(input_path):
     bottom_raw = get_bottom_lines(cap)
     bottom = postprocessing_bottom_lines(bottom_raw, avg_motion)
     left_raw, right_raw = get_lateral_lines(cap, bottom)
-    left, right = postprocessing_lateral_lines(left_raw, right_raw, avg_motion)
+    left, right = postprocessing_lateral_lines(
+        left_raw, right_raw, avg_motion, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    )
     upper_raw = get_upper_lines(cap, TEMPLATE_PIN_PATH, bottom, left, right)
     pts = postprocessing_upper_lines(cap, bottom, left, right, upper_raw, avg_motion)
 
@@ -155,9 +158,9 @@ def run_ball_detection(input_path, lane_csv):
     process_video_with_roi(
         input_path, lane_csv, VIDEO_BALL_DETECTION_PATH, BALL_COORD_PATH
     )
-    process_data(BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
+    process_data(input_path, lane_csv, BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
     process_reconstruction(lane_csv, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH)
-    process_data_transformed(BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
+    process_data_transformed(input_path, BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
     trajectory_on_video(
         input_path,
         BALL_COORD_TRANS_CLEAR_PATH,
@@ -178,14 +181,10 @@ def run_ball_detection(input_path, lane_csv):
     return ball_web, BALL_COORD_CLEAR_PATH
 
 
-def run_reconstruction_and_trajectory(input_path, ball_csv_clean):
-    # reconstruction steps
-    process_reconstruction(
-        LANE_POINTS_PATH, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH
-    )
-    process_data_transformed(BALL_COORD_TRANS_PATH, ball_csv_clean)
+def run_reconstruction_and_trajectory(input_path):
+    # reconstruction steps (the lane coordinates come from the ball detection stage)
     process_reconstruction_deformed(
-        ball_csv_clean, BALL_COORD_DEFORMED_PATH, TEMPLATE_LANE_PATH
+        BALL_COORD_TRANS_CLEAR_PATH, BALL_COORD_DEFORMED_PATH, TEMPLATE_LANE_PATH
     )
 
     # trajectory steps
@@ -213,12 +212,7 @@ def run_reconstruction_and_trajectory(input_path, ball_csv_clean):
 
 def run_spin_analysis(input_path):
     process_spin(input_path, BALL_LOWER_COORD_CLEAN_PATH, ROTATION_DATA_PATH)
-    spin_post_processing(
-        ROTATION_DATA_PATH,
-        ROTATION_DATA_PROCESSED_PATH,
-        BALL_LOWER_COORD_CLEAN_PATH,
-        input_path,
-    )
+    spin_post_processing(input_path, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH)
     spin_video_creation(
         input_path,
         VIDEO_SPHERE_RAW_PATH,
@@ -274,8 +268,13 @@ def main():
 
     # 1️⃣ Upload
     uploaded = st.file_uploader("1️⃣ Upload recording", type=["mp4", "avi"])
-    if uploaded:
-        st.session_state.input_path = save_uploaded_video(uploaded)
+    # Streamlit reruns the script at every interaction: save each file only once
+    if uploaded and st.session_state.get("uploaded_id") != uploaded.file_id:
+        st.session_state.uploaded_id = uploaded.file_id
+        path = save_uploaded_video(uploaded)
+        st.session_state.input_path = normalize_video(
+            path, path.replace(".mp4", "_normalized.mp4")
+        )
 
     # 2️⃣ Lane Detection
     with st.expander("2️⃣ Lane Detection", expanded=True):
@@ -314,9 +313,7 @@ def main():
         elif not st.session_state.trajectory_vid_web:
             if st.button("Run Reconstruction + Trajectory"):
                 traj_web, traj_on_video, deformed_csv = (
-                    run_reconstruction_and_trajectory(
-                        st.session_state.input_path, st.session_state.ball_csv_clean
-                    )
+                    run_reconstruction_and_trajectory(st.session_state.input_path)
                 )
                 st.session_state.trajectory_vid_web = traj_web
                 st.session_state.deformed_csv = deformed_csv

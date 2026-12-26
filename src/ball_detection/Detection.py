@@ -81,14 +81,10 @@ def compute_upper_polygon(points: np.ndarray) -> np.ndarray:
     top_points = points[top_indices]
     left_top, right_top = sorted(top_points, key=lambda pt: pt[0])
 
-    left_top_mod = [
-        left_top[0] - 500,
-        left_top[1] + 150,
-    ]  # TODO: calculate it in another way (proportions between the lines?)
-    right_top_mod = [
-        right_top[0] + 150,
-        right_top[1] + 150,
-    ]  # TODO: calculate it in another way (proportions between the lines?)
+    # wide enough on both sides: the region is then intersected with the lane, that can
+    # lean to the left or to the right depending on the position of the camera
+    left_top_mod = [left_top[0] - 500, left_top[1] + 150]
+    right_top_mod = [right_top[0] + 500, right_top[1] + 150]
 
     return np.array(
         [
@@ -133,6 +129,17 @@ def remove_background(
     mask = cv2.fillPoly(np.zeros(image.shape[:2], dtype=np.uint8), [polygon], 255)
     result = cv2.bitwise_and(image, image, mask=mask)
     return result, polygon
+
+
+def crop_to_polygon(image: np.ndarray, polygon: np.ndarray, margin: int = 10):
+    """
+    Drop the part of a masked image that is certainly black.
+    Returns:
+        tuple: the cropped image and the (x, y) offset of its corner.
+    """
+    x, y, w, h = cv2.boundingRect(polygon)
+    x0, y0 = max(x - margin, 0), max(y - margin, 0)
+    return image[y0 : y + h + margin, x0 : x + w + margin], (x0, y0)
 
 
 def preprocess_roi(image: np.ndarray) -> np.ndarray:
@@ -292,7 +299,7 @@ def process_video_with_roi(
             break
 
         try:
-            masked_frame, _ = remove_background(frame_idx, df, frame)
+            masked_frame, polygon = remove_background(frame_idx, df, frame)
 
             if consistency_counter < CONSISTENCY_THRESHOLD and first_time:
                 upper_polygon = compute_upper_polygon(
@@ -303,7 +310,7 @@ def process_video_with_roi(
                 search_region = cv2.bitwise_and(
                     masked_frame, masked_frame, mask=upper_mask
                 )
-                roi_offset = (0, 0)
+                search_region, roi_offset = crop_to_polygon(search_region, polygon)
                 preprocessed = preprocess_roi(search_region)
                 r_approx = compute_approx_radius(df)
                 circles = detect_circle(preprocessed, r_approx)
@@ -314,8 +321,7 @@ def process_video_with_roi(
                 preprocessed = preprocess_roi(search_region)
                 circles = detect_circle_roi(preprocessed, r_approx)
             else:
-                search_region = masked_frame
-                roi_offset = (0, 0)
+                search_region, roi_offset = crop_to_polygon(masked_frame, polygon)
                 preprocessed = preprocess_roi(search_region)
                 circles = detect_circle_after_roi(preprocessed, r_approx)
 

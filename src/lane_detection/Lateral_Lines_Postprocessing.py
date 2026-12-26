@@ -198,10 +198,43 @@ def postprocessing_lines_iterated(lines, avg_movement, threshold_factor=1):
     return processed_line
 
 
+""" Mirror the lines horizontally (missing lines, all zeros, are left unchanged)"""
+
+
+def mirror_lines(lines, frame_width):
+    mirrored = []
+    for x1, y1, x2, y2 in lines:
+        if x1 == y1 == x2 == y2 == 0:
+            mirrored.append([x1, y1, x2, y2])
+        else:
+            # swap the endpoints to keep them ordered from left to right
+            mirrored.append([frame_width - x2, y2, frame_width - x1, y1])
+    return mirrored
+
+
+""" A line is identified by its closest point to the origin, the top-left corner: this is
+    ill-conditioned if the line passes close to it. The mirrored image is used when the
+    line is farther from the top-right corner. """
+
+
+def postprocessing_lateral_line(lines, avg_movement, frame_width):
+    mirrored = mirror_lines(lines, frame_width)
+
+    def distance_from_origin(candidates):
+        points = [p for p in get_relevant_points(candidates) if p != (0, 0)]
+        return np.median(np.hypot(*np.transpose(points))) if points else 0
+
+    if distance_from_origin(mirrored) > distance_from_origin(lines):
+        processed = postprocessing_lines_iterated(mirrored, avg_movement)
+        return mirror_lines(processed, frame_width)
+    return postprocessing_lines_iterated(lines, avg_movement)
+
+
 """ Postprocessing of the lateral lines, done separately"""
 
 
-def postprocessing_lateral_lines(left_lines, right_lines, avg_movement):
-    left_lines_processed = postprocessing_lines_iterated(left_lines, avg_movement)
-    right_lines_processed = postprocessing_lines_iterated(right_lines, avg_movement)
-    return left_lines_processed, right_lines_processed
+def postprocessing_lateral_lines(left_lines, right_lines, avg_movement, frame_width):
+    return (
+        postprocessing_lateral_line(left_lines, avg_movement, frame_width),
+        postprocessing_lateral_line(right_lines, avg_movement, frame_width),
+    )

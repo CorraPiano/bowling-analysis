@@ -1,6 +1,8 @@
 import cv2
 import numpy as np
 
+from utility.Parallel import map_frames
+
 """ Compute the determinant """
 
 
@@ -102,8 +104,9 @@ def get_upper_horizontal_line_first_estimate(frame, triangle):
     # Convert masked image to grayscale for easier intensity check
     gray_masked = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    # Start from row y = 100
-    start_y = triangle[0][1]
+    # Start from the highest of the two bottom vertices: below it only a corner of the
+    # lane is visible, when the bottom line is inclined
+    start_y = min(triangle[0][1], triangle[1][1], gray_masked.shape[0] - 1)
     width = gray_masked.shape[1]
     stop_row = None
 
@@ -117,11 +120,11 @@ def get_upper_horizontal_line_first_estimate(frame, triangle):
             break
 
     if stop_row is None:
-        print("No row found with <2% non-black pixels after y=100.")
-        return None
+        # the colour filter found nothing: fall back to the vertex of the triangle
+        stop_row = max(int(triangle[:, 1].min()), 0)
 
     #  Define the horizontal line
-    horizontal_upper_line = [0, y, width, y]
+    horizontal_upper_line = [0, stop_row, width, stop_row]
 
     return horizontal_upper_line
 
@@ -242,36 +245,17 @@ def compute_upper_line(frame, template, bottom_line, left_line, right_line):
 
 
 def get_upper_lines(cap, template_path, bottom_lines, left_lines, right_lines):
-    # Reset the video to the beginning
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
     # get template
     template = cv2.imread(template_path, 0)  # 0 for the grayscale image
 
-    # Loop through each frame in the video
-    frame_index = 0
-    upper_lines = []
-    while frame_index < len(bottom_lines):
-        ret, video_frame = cap.read()
-        if not ret:
-            print(
-                "Failed to read the frame at iteration (Lateral linesdetection)",
-                frame_index,
-            )
-            break
-
-        # Compute the three lines in the frame
-        upper_line = compute_upper_line(
-            frame=video_frame,
+    return map_frames(
+        cap,
+        lambda i, frame: compute_upper_line(
+            frame=frame,
             template=template,
-            bottom_line=bottom_lines[frame_index],
-            left_line=left_lines[frame_index],
-            right_line=right_lines[frame_index],
-        )
-
-        # Append the lines to the lists
-        upper_lines.append(upper_line)
-
-        # Increment the frame index
-        frame_index += 1
-    return upper_lines
+            bottom_line=bottom_lines[i],
+            left_line=left_lines[i],
+            right_line=right_lines[i],
+        ),
+        max_frames=len(bottom_lines),
+    )

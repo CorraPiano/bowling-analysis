@@ -3,6 +3,8 @@ import math
 import cv2
 import numpy as np
 
+from utility.Parallel import map_frames
+
 """ get the edges from the frame (extract only brown and rose) using Canny and with the otsu threshold"""
 
 
@@ -123,24 +125,4 @@ def bottom_detection(frame):
 
 
 def get_bottom_lines(cap) -> list:
-    # Reset the video to the beginning
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    # Initialize num_frame e horizontal_line
-    horizontal_lines = [None] * int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    num_frame = 0
-
-    # Loop through each frame in the video
-    while num_frame < int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
-        ret, frame = cap.read()
-        if not ret:
-            print("Failed to read the frame (bottom detection):", num_frame)
-            break
-
-        # Perform operations on the current frame
-        horizontal_lines[num_frame] = bottom_detection(frame)
-
-        # Increment the frame counter
-        num_frame += 1
-
-    return horizontal_lines
+    return map_frames(cap, lambda _, frame: bottom_detection(frame))

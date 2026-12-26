@@ -25,7 +25,8 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
 - Frame extraction and video preprocessing
 - Lane and background segmentation
 - 3D trajectory reconstruction
-- Spin and rotation estimation using Optical Flow
+- Ball tracking driven by the lane geometry and the contrast along the contour
+- Spin estimation by registration of the whole ball texture on a sphere (no optical flow, no neural networks)
 - Visualization and result compilation
 
 ## Repository structure
@@ -33,6 +34,7 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
 ```bash
 ├── data/                          # Raw and processed data
 │   ├── auxiliary_data/            # Shared resources (e.g., circle_positions/)
+│   ├── ground_truth/              # Manual annotations of the ball, used for the evaluation
 │   ├── recording_1/               # Data for recording 1
 │   ├── recording_2/               # Data for recording 2
 │   ├── recording_3/               # Data for recording 3
@@ -65,6 +67,7 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
 │   ├── app.py                     # Web app entry point
 │   ├── main.py                    # Main script to run the project
 │   ├── ball_detection/            # Ball detection logic
+│   ├── evaluation/                # Quality measures, to compare versions of the algorithm
 │   ├── lane_detection/            # Lane detection logic
 │   ├── reconstruction/            # 3D reconstruction logic
 │   ├── spin/                      # Spin analysis logic
@@ -107,6 +110,28 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
    This will open an interactive web interface in your browser, allowing you to execute the full bowling analysis pipeline without using the command line.
 5. Follow the prompts to select the recording and adjust parameters as needed.
 6. Use Jupyter notebooks in the `notebook/` directory for analysis and visualization.
+
+## Evaluation
+
+After running the pipeline on the four recordings, from the root of the project:
+
+```bash
+python src/evaluation/Evaluate.py
+```
+
+It prints the distance of the ball from the manual annotations, how well the estimated
+rotation predicts the ball 1, 2 and 3 frames later, and the error on synthetic balls with
+known rotation.
+
+## Known limits
+
+- The lane must be roughly centred, with its four borders visible, wood-coloured and well
+  lit. On videos from other bowling alleys the lane detection is the weakest stage: check
+  the lane drawn on the output video before trusting the results.
+- The spin needs a ball with a visible pattern. If the texture is not clear enough a
+  warning is printed; the `quality` column of the rotation data gives the correlation of
+  each frame.
+- The spin close to the pins, where the ball is small, is less reliable.
 
 ## Contacts
 

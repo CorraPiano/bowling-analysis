@@ -28,6 +28,7 @@ from trajectory.Trajectory_on_reconstruction_deformed import (
 from trajectory.Trajectory_on_video import trajectory_on_video
 from ball_detection.Post_processing_smoothing import process_coordinates_final
 from utility.Final_video_creation import create_final_video
+from utility.Normalize_video import normalize_video
 
 
 # ===================================================================================
@@ -194,13 +195,21 @@ if __name__ == "__main__":
     # ===============================================================================
     # LANE DETECTION
     # ===============================================================================
+    INPUT_VIDEO_PATH = normalize_video(
+        INPUT_VIDEO_PATH,
+        PROJECT_ROOT
+        / "output_data"
+        / f"recording_{VIDEO_NUM}"
+        / "other_video"
+        / f"Recording_normalized_{VIDEO_NUM}.mp4",
+    )
     cap = cv2.VideoCapture(INPUT_VIDEO_PATH)
     avg_motion = estimate_background_motion(cap)
     bottom_lines_raw = get_bottom_lines(cap)
     bottom_lines = postprocessing_bottom_lines(bottom_lines_raw, avg_motion)
     left_lines_raw, right_lines_raw = get_lateral_lines(cap, bottom_lines)
     left_lines, right_lines = postprocessing_lateral_lines(
-        left_lines_raw, right_lines_raw, avg_motion
+        left_lines_raw, right_lines_raw, avg_motion, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     )
     upper_lines_raw = get_upper_lines(
         cap, TEMPLATE_PIN_PATH, bottom_lines, left_lines, right_lines
@@ -217,11 +226,11 @@ if __name__ == "__main__":
     process_video_with_roi(
         INPUT_VIDEO_PATH, LANE_POINTS_PATH, VIDEO_BALL_DETECTION_PATH, BALL_COORD_PATH
     )
-    process_data(BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
+    process_data(INPUT_VIDEO_PATH, LANE_POINTS_PATH, BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
     process_reconstruction(
         LANE_POINTS_PATH, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH
     )
-    process_data_transformed(BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
+    process_data_transformed(INPUT_VIDEO_PATH, BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
     trajectory_on_video(
         INPUT_VIDEO_PATH,
         BALL_COORD_TRANS_CLEAR_PATH,
@@ -240,8 +249,6 @@ if __name__ == "__main__":
     # ===============================================================================
     # RECONSTRUCTION
     # ===============================================================================
-    # process_reconstruction(LANE_POINTS_PATH, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH)
-    # process_data_transformed(BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
     process_reconstruction_deformed(
         BALL_COORD_TRANS_CLEAR_PATH, BALL_COORD_DEFORMED_PATH, TEMPLATE_LANE_PATH
     )
@@ -264,12 +271,7 @@ if __name__ == "__main__":
     # SPIN
     # ===============================================================================
     process_spin(INPUT_VIDEO_PATH, BALL_LOWER_COORD_CLEAN_PATH, ROTATION_DATA_PATH)
-    spin_post_processing(
-        ROTATION_DATA_PATH,
-        ROTATION_DATA_PROCESSED_PATH,
-        BALL_LOWER_COORD_CLEAN_PATH,
-        INPUT_VIDEO_PATH,
-    )
+    spin_post_processing(INPUT_VIDEO_PATH, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH)
     spin_video_creation(
         INPUT_VIDEO_PATH,
         VIDEO_SPHERE_RAW_PATH,

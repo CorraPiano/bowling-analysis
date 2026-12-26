@@ -3,6 +3,26 @@ import numpy as np
 
 from utility.Parallel import map_frames
 
+"""
+The upper line is the pin base, found by looking for the row of standing pins: several
+pins, all with the size expected at that distance, resting on the same horizontal line.
+"""
+
+# Geometry of the lane and of the pin template
+PIN_TO_LANE_WIDTH = 381 / 1066  # pin height over lane width
+TEMPLATE_PIN_ROWS = 142 / 152  # rows of the template covered by the pin
+TEMPLATE_BASE_ROW = 143 / 152  # row of the template where the pin rests
+FAR_TO_NEAR = (0.12, 0.65)  # possible lane width at the pins over the one at the foul line
+
+PIN_HEIGHT = 40  # height in pixels of the resized pins, when the lateral lines are usable
+FREE_PIN_HEIGHT = 24  # the same, for the search over the whole frame
+FREE_LANE_WIDTHS = (0.07, 0.25)  # lane width at the pins over the frame width
+
+MIN_PEAK = 0.45  # minimum correlation of a single pin
+MIN_ROW_SCORE = 1.2  # minimum score of a row of pins (about three clear pins)
+GOOD_ROW_SCORE = 2.5  # below this score, also search outside the lines
+
+
 """ Compute the determinant """
 
 
@@ -30,215 +50,209 @@ def get_intersection(line_1, line_2):
     return x, y
 
 
-""" Calculate the distance between the two intersection points """
+"""Check that a line exists, is finite and is not parallel to the given axis."""
 
 
-def euclidean_distance(p1, p2):
-    return np.sqrt((p2[0] - p1[0]) ** 2 + (p2[1] - p1[1]) ** 2)
+def is_valid_line(line, vertical=True):
+    try:
+        x1, y1, x2, y2 = (float(v) for v in line)
+    except (TypeError, ValueError):
+        return False
+    if not np.isfinite([x1, y1, x2, y2]).all():
+        return False
+    # a lateral line must cross the rows, the bottom line must cross the columns
+    return y1 != y2 if vertical else x1 != x2
 
 
-def cut_frame_triangle(frame, bottom_line, left_line, rigth_line):
-    """Cut the image based on the lines defined in the DataFrame."""
-    width = frame.shape[1]
-    height = frame.shape[0]
-    # --- Get extended lines ---
-    bottom_line = get_extended_line(bottom_line, width, height)
-    left_line = get_extended_line(left_line, width, height)
-    rigth_line = get_extended_line(rigth_line, width, height)
-
-    # --- Get triangle intersection points ---
-    int1 = get_intersection(bottom_line, left_line)
-    int2 = get_intersection(bottom_line, rigth_line)
-    int3 = get_intersection(left_line, rigth_line)
-
-    if None in [int1, int2, int3]:
-        raise ValueError("Could not find all three triangle points")
-
-    triangle = np.array([int1, int2, int3])
-
-    # --- Create mask and apply it ---
-    mask = np.zeros((height, width), dtype=np.uint8)
-    cv2.drawContours(mask, [triangle], 0, 255, -1)
-
-    masked_frame = cv2.bitwise_and(frame, frame, mask=mask)
-
-    return masked_frame, triangle
+"""Describe the lane given by the three lines, None if they do not make sense."""
 
 
-""" Extraxt the brown and rose colors"""
+def get_lane_geometry(bottom_line, left_line, right_line):
+    if not (
+        is_valid_line(bottom_line, vertical=False)
+        and is_valid_line(left_line)
+        and is_valid_line(right_line)
+    ):
+        return None
+
+    def x_at(line, y):
+        x1, y1, x2, y2 = (float(v) for v in line)
+        return x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+
+    x1, y1, x2, y2 = (float(v) for v in bottom_line)
+    centre = (x_at(left_line, y1) + x_at(right_line, y1)) / 2
+    foul = y1 + (y2 - y1) * (centre - x1) / (x2 - x1)
+
+    width_near = x_at(right_line, foul) - x_at(left_line, foul)
+    width_far = x_at(right_line, foul - 100) - x_at(left_line, foul - 100)
+    if width_near <= 0 or width_far >= width_near:
+        return None  # the lines do not converge going away from the camera
+
+    # row where the two lateral lines meet
+    apex = foul - 100 * width_near / (width_near - width_far)
+
+    return {
+        "left": lambda y: x_at(left_line, y),
+        "right": lambda y: x_at(right_line, y),
+        "foul": foul,
+        "apex": apex,
+        "width": width_near,
+    }
 
 
-def extract_br_frame(frame):
-    # Convert frame to HSV color space
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-
-    # Brown range
-    lower_brown = np.array([00, 00, 50])
-    upper_brown = np.array([20, 255, 255])
-
-    # Rose (pinkish-red)
-    lower_rose = np.array([150, 30, 200])
-    upper_rose = np.array([180, 200, 255])
-
-    # Create masks
-    mask_brown = cv2.inRange(hsv, lower_brown, upper_brown)
-    mask_rose = cv2.inRange(hsv, lower_rose, upper_rose)
-
-    # Combine both masks
-    combined_mask = cv2.bitwise_or(mask_brown, mask_rose)
-
-    # Apply the combined mask to the original frame
-    brown_and_rose_frame = cv2.bitwise_and(frame, frame, mask=combined_mask)
-
-    return brown_and_rose_frame
+"""Find the bases of the pins of one size inside a region of the frame."""
 
 
-""" Get a first estimate of the upper line 
-    by finding the y-point in the triangle where the horizontal line becomes 985 balck"""
+def match_pins(gray, template, region, pin_height, resized_height):
+    height, width = gray.shape
+    x0, y0, x1, y1 = region
+    x0, x1 = max(int(x0), 0), min(int(x1), width)
+    y0, y1 = max(int(y0), 0), min(int(y1), height)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return np.empty((0, 3))
+
+    # resize the region instead of the template, so that pins have always the same size
+    scale = resized_height / (pin_height * 1.0)
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    roi = cv2.resize(
+        gray[y0:y1, x0:x1], None, fx=scale, fy=scale, interpolation=interpolation
+    )
+    if roi.shape[0] < template.shape[0] or roi.shape[1] < template.shape[1]:
+        return np.empty((0, 3))
+
+    result = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
+    neighbourhood = np.ones(
+        (int(resized_height * 0.3), int(resized_height * 0.25)), np.uint8
+    )
+    rows, cols = np.nonzero(
+        (result >= cv2.dilate(result, neighbourhood)) & (result > MIN_PEAK)
+    )
+
+    x = x0 + (cols + template.shape[1] / 2) / scale
+    y = y0 + (rows + TEMPLATE_BASE_ROW * template.shape[0]) / scale
+    return np.column_stack([x, y, result[rows, cols]])
 
 
-def get_upper_horizontal_line_first_estimate(frame, triangle):
-    # Threshold for black (treat anything darker than this as black)
-    black_thresh = 30
-
-    # Convert masked image to grayscale for easier intensity check
-    gray_masked = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-    # Start from the highest of the two bottom vertices: below it only a corner of the
-    # lane is visible, when the bottom line is inclined
-    start_y = min(triangle[0][1], triangle[1][1], gray_masked.shape[0] - 1)
-    width = gray_masked.shape[1]
-    stop_row = None
-
-    for y in range(start_y, -1, -1):  # go from int1 down to 0
-        row = gray_masked[y, :]
-        non_black_pixels = np.count_nonzero(row > black_thresh)
-        percentage_non_black = (non_black_pixels / len(row)) * 100
-
-        if percentage_non_black < 2:
-            stop_row = y
-            break
-
-    if stop_row is None:
-        # the colour filter found nothing: fall back to the vertex of the triangle
-        stop_row = max(int(triangle[:, 1].min()), 0)
-
-    #  Define the horizontal line
-    horizontal_upper_line = [0, stop_row, width, stop_row]
-
-    return horizontal_upper_line
+"""
+Pick the row with the strongest group of aligned pins.
+pins is an array of (x, base y, correlation, pin height).
+"""
 
 
-""" Apply template matching too tdetect the bottom point of the pins"""
+def best_pin_row(pins):
+    best_score, best_row = 0.0, None
+    pins = pins[np.argsort(-pins[:, 2])]
+    for x, y, _, pin_height in pins:
+        # pins on the same base line and no farther than a lane width
+        near = pins[
+            (np.abs(pins[:, 1] - y) < 0.12 * pin_height)
+            & (np.abs(pins[:, 0] - x) < pin_height / PIN_TO_LANE_WIDTH)
+        ]
+        selected = []
+        for pin in near:
+            if all(abs(pin[0] - other[0]) > 0.25 * pin_height for other in selected):
+                selected.append(pin)
+                if len(selected) == 10:
+                    break
+        selected = np.array(selected)
+        score = float(np.sum(selected[:, 2] - 0.4))
+        if score > best_score:
+            best_score, best_row = score, selected
+    return best_score, best_row
 
 
-def template_matching(
-    br_frame, template, upper_horizontal_estimated, left_line, right_line
-):
-    # computed estimated intersection between upper and lateral lines
-    intersection_left = get_intersection(left_line, upper_horizontal_estimated)
-    intersection_right = get_intersection(right_line, upper_horizontal_estimated)
-    # compute the length of the upper line in the frame
-    distance = euclidean_distance(intersection_left, intersection_right)
-
-    # Compute the correct dimension of the template
-    lane_width = 1066
-    pin_height_real = 381 + 40  # 20 is the margin taken from the template
-    pin_height_template = template.shape[0]
-    pin_width_template = template.shape[1]
-
-    pin_height = (pin_height_real * distance) / lane_width
-    f = pin_height / pin_height_template
-
-    template = cv2.resize(template, (0, 0), fx=f, fy=f)
-
-    new_width = int(pin_width_template * f)
-    new_height = int(pin_height_template * f)
-
-    # --- Template matching ---
-    gray_frame = cv2.cvtColor(br_frame, cv2.COLOR_BGR2GRAY)
-
-    # Method for doing Template Matching
-    method = cv2.TM_CCOEFF
-
-    img = gray_frame.copy()
-    result = cv2.matchTemplate(
-        img, template, method
-    )  # This performs Convolution, the output will be (Width - w + 1, Height - h + 1)
-    min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(
-        result
-    )  # This returns min, max values, min, max locations
-    location = max_loc
-
-    bottom_right = (location[0] + new_width, location[1] + new_height)
-
-    return bottom_right
+"""Search the pins where the lateral and bottom lines say they can be."""
 
 
-"""Extend a line to the image boundaries."""
+def search_in_lane(gray, template, geometry):
+    found = []
+    step = 1.12
+    ratio = FAR_TO_NEAR[0]
+    depth = geometry["foul"] - geometry["apex"]
+    while ratio < FAR_TO_NEAR[1]:
+        # band of rows where the lane is about as wide as lane_width
+        lane_width = geometry["width"] * ratio * step**0.5
+        top = geometry["apex"] + depth * ratio
+        bottom = geometry["apex"] + depth * ratio * step
+        ratio *= step
+        pin_height = PIN_TO_LANE_WIDTH * lane_width
+        if pin_height < 8 or bottom <= 0 or top >= gray.shape[0]:
+            continue
+
+        middle = (top + bottom) / 2
+        margin = 0.25 * lane_width  # tolerate inaccurate lateral lines
+        region = (
+            geometry["left"](middle) - margin,
+            top - 1.15 * pin_height,
+            geometry["right"](middle) + margin,
+            bottom + 0.2 * pin_height,
+        )
+        pins = match_pins(gray, template, region, pin_height, PIN_HEIGHT)
+        pins = pins[(pins[:, 1] >= top) & (pins[:, 1] < bottom)]
+        found.append(np.column_stack([pins, np.full(len(pins), pin_height)]))
+
+    if not found:
+        return 0.0, None
+    return best_pin_row(np.vstack(found))
 
 
-def get_extended_line(line, img_width=2000, img_height=2000):
-    x1, y1, x2, y2 = line
-    if x1 == x2:
-        return (x1, 0), (x2, img_height)
-
-    m = (y2 - y1) / (x2 - x1)
-    b = y1 - m * x1
-    points = []
-
-    y_left = int(m * 0 + b)
-    y_right = int(m * img_width + b)
-    if 0 <= y_left <= img_height:
-        points.append((0, y_left))
-    if 0 <= y_right <= img_height:
-        points.append((img_width, y_right))
-
-    if m != 0:
-        x_top = int((0 - b) / m)
-        x_bottom = int((img_height - b) / m)
-        if 0 <= x_top <= img_width:
-            points.append((x_top, 0))
-        if 0 <= x_bottom <= img_width:
-            points.append((x_bottom, img_height))
-    extended_line = [points[0][0], points[0][1], points[1][0], points[1][1]]
-
-    return extended_line if len(points) >= 2 else [x1, y1, x2, y2]
+"""Search the pins over the whole frame, when the lines are missing or wrong."""
 
 
-""" correct the inclination of the founded upper line"""
-
-
-def correct_inclination(bottom_right, bottom_line, frame):
-    # set the line horizontal
-    ux1 = bottom_right[0]
-    uy1 = bottom_right[1]
-    ux2 = bottom_right[0] + 100
-    uy2 = bottom_right[1]
-
-    # Calculate the extended line points
-    width = frame.shape[1]
-    height = frame.shape[0]
-    upper_line = get_extended_line([ux1, uy1, ux2, uy2], width, height)
-    return upper_line
+def search_in_frame(gray, template, foul):
+    height, width = gray.shape
+    best = 0.0, None
+    lane_width = FREE_LANE_WIDTHS[0] * width
+    while lane_width <= FREE_LANE_WIDTHS[1] * width:
+        pin_height = PIN_TO_LANE_WIDTH * lane_width
+        pins = match_pins(
+            gray, template, (0, 0, width, foul), pin_height, FREE_PIN_HEIGHT
+        )
+        score, row = best_pin_row(
+            np.column_stack([pins, np.full(len(pins), pin_height)])
+        )
+        if score > best[0]:
+            best = score, row
+        lane_width *= 1.15
+    return best
 
 
 """ Compute the upper line in a single frame"""
 
 
-def compute_upper_line(frame, template, bottom_line, left_line, right_line):
-    cutted_frame, triangle = cut_frame_triangle(
-        frame, bottom_line, left_line, right_line
-    )
-    br_frame = extract_br_frame(cutted_frame)
-    upper_horizontal_estimated = get_upper_horizontal_line_first_estimate(
-        br_frame, triangle
-    )
-    bottom_rigth_point_pin = template_matching(
-        cutted_frame, template, upper_horizontal_estimated, left_line, right_line
-    )
-    upper_line = correct_inclination(bottom_rigth_point_pin, bottom_line, frame)
-    return upper_line
+def compute_upper_line(frame, templates, bottom_line, left_line, right_line):
+    """
+    Return the pin base as a horizontal line [x1, y, x2, y], where x1 and x2 are the
+    lane edges estimated from the pins. y is NaN if no row of pins is visible.
+    """
+    height, width = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    geometry = get_lane_geometry(bottom_line, left_line, right_line)
+    score, row = 0.0, None
+    if geometry is not None:
+        score, row = search_in_lane(gray, templates[0], geometry)
+
+    if score < GOOD_ROW_SCORE:
+        foul = height
+        if is_valid_line(bottom_line, vertical=False):
+            middle = (float(bottom_line[1]) + float(bottom_line[3])) / 2
+            if 0.3 * height < middle < height:
+                foul = middle
+        free_score, free_row = search_in_frame(gray, templates[1], foul)
+        # leave the lane only for a clearly better row
+        if free_score > max(1.3 * score, MIN_ROW_SCORE):
+            score, row = free_score, free_row
+
+    if score < MIN_ROW_SCORE:
+        return [0, np.nan, width, np.nan]
+
+    y = int(round(float(np.median(row[:, 1]))))
+    # the outer pins are 914 mm apart, the lane is 1066 mm wide
+    centre = (row[:, 0].min() + row[:, 0].max()) / 2
+    half = (row[:, 0].max() - row[:, 0].min()) / 2 * 1066 / 914
+    half = max(half, row[0, 3])
+    return [int(centre - half), y, int(centre + half), y]
 
 
 """ Compute the upper lines from the bottom and lateral lines"""
@@ -247,15 +261,23 @@ def compute_upper_line(frame, template, bottom_line, left_line, right_line):
 def get_upper_lines(cap, template_path, bottom_lines, left_lines, right_lines):
     # get template
     template = cv2.imread(template_path, 0)  # 0 for the grayscale image
+    templates = []
+    for pin_height in (PIN_HEIGHT, FREE_PIN_HEIGHT):
+        factor = pin_height / (TEMPLATE_PIN_ROWS * template.shape[0])
+        templates.append(
+            cv2.resize(
+                template, (0, 0), fx=factor, fy=factor, interpolation=cv2.INTER_AREA
+            )
+        )
 
     return map_frames(
         cap,
         lambda i, frame: compute_upper_line(
             frame=frame,
-            template=template,
+            templates=templates,
             bottom_line=bottom_lines[i],
-            left_line=left_lines[i],
-            right_line=right_lines[i],
+            left_line=left_lines[i] if i < len(left_lines) else None,
+            right_line=right_lines[i] if i < len(right_lines) else None,
         ),
         max_frames=len(bottom_lines),
     )

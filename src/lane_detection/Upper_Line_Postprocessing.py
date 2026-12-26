@@ -2,7 +2,84 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from lane_detection.Upper_Line_Detection import get_intersection
+from lane_detection.Upper_Line_Detection import get_intersection, is_valid_line
+
+"""
+Replace the missing or broken lines with the ones of the nearest frames.
+If a line is missing in all the frames, default_line is used.
+"""
+
+
+def fill_missing_lines(lines, default_line, vertical=True):
+    valid = [i for i, line in enumerate(lines) if is_valid_line(line, vertical)]
+    if not valid:
+        return [default_line] * len(lines)
+    nearest = np.interp(np.arange(len(lines)), valid, np.arange(len(valid)))
+    return [lines[valid[int(round(k))]] for k in nearest]
+
+
+"""Guess a lateral line from the other one and from the lane edge seen at the pins."""
+
+
+def guess_lateral_line(edge_x, pin_y, pin_width, other_line, side, bottom_y):
+    if other_line is not None and is_valid_line(other_line):
+        x1, y1, x2, y2 = (float(v) for v in other_line)
+        slope = -(x2 - x1) / (y2 - y1)  # mirror the other line
+    else:
+        slope = side * pin_width / (bottom_y - pin_y)
+    return [edge_x, pin_y, edge_x + slope * (bottom_y - pin_y), bottom_y]
+
+
+"""
+Remove the frames where the pin base is missing or far from its neighbours and
+interpolate them. Return the raw lines with the cleaned heights.
+"""
+
+
+def clean_upper_lines(upper_lines, frame_height, window=31):
+    y = pd.Series([line[1] for line in upper_lines], dtype=float)
+    if y.isna().all():
+        y[:] = frame_height * 0.25  # no pins seen in the whole video
+    reference = y.rolling(window, center=True, min_periods=1).median()
+    reference = reference.interpolate(limit_direction="both")
+    y = y.where((y - reference).abs() <= 0.02 * frame_height)
+    y = y.interpolate(limit_direction="both")
+    return [
+        [line[0], int(round(value)), line[2], int(round(value))]
+        for line, value in zip(upper_lines, y)
+    ]
+
+
+""" Make all the lines usable, whatever the previous stages returned"""
+
+
+def prepare_lines(bottom_lines, left_lines, right_lines, upper_lines, width, height):
+    n = min(len(bottom_lines), len(upper_lines))
+    upper_lines = clean_upper_lines(upper_lines[:n], height)
+    bottom_y = int(0.95 * height)
+    bottom_lines = fill_missing_lines(
+        list(bottom_lines[:n]), [0, bottom_y, width, bottom_y], vertical=False
+    )
+
+    pin_y = float(np.median([line[1] for line in upper_lines]))
+    edges = [
+        float(np.median([line[k] for line in upper_lines])) for k in (0, 2)
+    ]
+    pin_width = edges[1] - edges[0]
+    if pin_width >= width:  # no pins seen: assume a centred lane
+        edges, pin_width = [0.45 * width, 0.55 * width], 0.1 * width
+
+    sides = [list(left_lines[:n]), list(right_lines[:n])]
+    found = [next((l for l in lines if is_valid_line(l)), None) for lines in sides]
+    for k, side in enumerate((-1, 1)):
+        sides[k] += [None] * (n - len(sides[k]))  # pad missing frames
+        default = guess_lateral_line(
+            edges[k], pin_y, pin_width, found[1 - k], side, bottom_y
+        )
+        sides[k] = fill_missing_lines(sides[k], default)
+
+    return bottom_lines, sides[0], sides[1], upper_lines
+
 
 """ Create a df of the 4 corners of the lane from the 4 lines"""
 
@@ -60,88 +137,6 @@ def is_disappeared(bl_0, br_0, bl, br, tr, tl, max_y, threshold=0.99):
     return None, None
 
 
-""" Remove outliers and compute the missing coordinates"""
-
-
-def postprocessing_upper(points_df, bottom_y_distances):
-    df = points_df[["Frame", "up_left_y"]].copy()
-    df_length = len(df)
-
-    distances = np.diff(df["up_left_y"].values)
-
-    mean_distance = np.mean(distances)
-    std_distance = np.std(distances)
-
-    threshold = std_distance
-    num_outliers = 100
-
-    while num_outliers > 0:
-        filtered_distances = np.where(np.abs(distances) > threshold, np.nan, distances)
-        num_outliers = np.sum(np.isnan(filtered_distances))
-
-        # Find NaN indeces
-        nan_indices = np.where(np.isnan(filtered_distances))[0]
-        # compute next indeces (I want to remove them from df)
-        next_indices = nan_indices + 1
-        next_indices = next_indices[next_indices < len(df)]
-        # Remove lines
-        df = df.drop(index=df.index[next_indices]).reset_index(drop=True)
-
-        # compute angain the distances
-        distances = np.diff(df["up_left_y"].values)
-
-    # interpolate to found the missing values
-    df["up_left_y"] = df["up_left_y"].interpolate(
-        method="linear", limit_direction="both"
-    )
-
-    # fill the remaining values at the end of the df with estimated values from the bottom line
-    for i in range(len(df), df_length):
-        if i >= len(df):
-            df = pd.concat(
-                [
-                    df,
-                    pd.DataFrame(
-                        {
-                            "Frame": [i],
-                            "up_left_y": [
-                                df.loc[i - 1, "up_left_y"] + bottom_y_distances[i - 1]
-                            ],
-                        }
-                    ),
-                ],
-                ignore_index=True,
-            )
-
-    # update points_df with the new values
-    for i, row in df.iterrows():
-        y = row["up_left_y"]
-        left_intersection = get_intersection(
-            [
-                points_df.loc[i, "bottom_left_x"],
-                points_df.loc[i, "bottom_left_y"],
-                points_df.loc[i, "up_left_x"],
-                points_df.loc[i, "up_left_y"],
-            ],
-            [0, y, 1000, y],
-        )
-        right_intersection = get_intersection(
-            [
-                points_df.loc[i, "bottom_right_x"],
-                points_df.loc[i, "bottom_right_y"],
-                points_df.loc[i, "up_right_x"],
-                points_df.loc[i, "up_right_y"],
-            ],
-            [0, y, 1000, y],
-        )
-        if left_intersection is not None and right_intersection is not None:
-            points_df.loc[i, "up_left_x"] = left_intersection[0]
-            points_df.loc[i, "up_left_y"] = left_intersection[1]
-            points_df.loc[i, "up_right_x"] = right_intersection[0]
-            points_df.loc[i, "up_right_y"] = right_intersection[1]
-    return points_df
-
-
 """ When the bottom line is visible it adjust the top line
 when it is not visible anymore, it compute the bottom line starting from the top one"""
 
@@ -157,7 +152,6 @@ def postprocessing_top_bottom(points_df, cap):
 
     # create a copy of the df
     df_copy = points_df.copy()
-    bottom_y_distances = np.diff(df_copy["bottom_left_y"].values)
 
     for i in range(1, len(points_df)):
         # select points
@@ -263,8 +257,7 @@ def postprocessing_top_bottom(points_df, cap):
         points_df.at[i, "up_right_x"] = tr_new[0]
         points_df.at[i, "up_right_y"] = tr_new[1]
 
-    # Postprocessingg of the upper lines to remove outliers
-    df = postprocessing_upper(points_df, bottom_y_distances)
+    df = points_df
     # recompute the bottom points based on the new upper line (if the bottom line is not visible anymore)
     if bottom_disappeared:
         for i in range(index_disappeared, len(points_df)):
@@ -291,8 +284,9 @@ def postprocessing_top_still(points_df):
     # Create a copy of the DataFrame to avoid modifying the original one
     df_copy = points_df.copy()
 
-    # Compute the mean of the 'up_left_y' column for the first half of the DataFrame
-    mean_value = df_copy.iloc[: len(df_copy) // 2]["up_left_y"].mean()
+    # Median of the 'up_left_y' column for the first half of the video, when the pins
+    # are standing
+    mean_value = df_copy.iloc[: (len(df_copy) + 1) // 2]["up_left_y"].median()
 
     # Compute the intersection between the horizontal line with y coordinate equal to the mean value and the laetral lines
     for i in range(len(df_copy)):
@@ -335,6 +329,12 @@ def publish_csv_lane_points(output_path, output_df):
 def postprocessing_upper_lines(
     cap, bottom_lines, left_lines, right_lines, upper_lines_raw, avg_motion
 ):
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    bottom_lines, left_lines, right_lines, upper_lines_raw = prepare_lines(
+        bottom_lines, left_lines, right_lines, upper_lines_raw, width, height
+    )
+
     # Create a DataFrame with the lane points
     points_df = create_points_df(bottom_lines, left_lines, right_lines, upper_lines_raw)
 

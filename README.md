@@ -22,6 +22,7 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
 ## Techniques Used
 
 - Lines and ball detection using OpenCV
+- Small neural network (MobileNetV3-Small, trained on synthetic lanes, run on CPU through OpenCV) to find the foul line and to check the lateral borders
 - Frame extraction and video preprocessing
 - Lane and background segmentation
 - 3D trajectory reconstruction

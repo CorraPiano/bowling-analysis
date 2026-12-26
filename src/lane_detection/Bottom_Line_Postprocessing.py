@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 from scipy.signal import medfilt, savgol_filter
 
+from lane_detection.Foul_Line import RegisteredLines
+
 """ get the intersection of each line with the orthogonal line passing through the origin"""
 
 
@@ -192,6 +194,10 @@ def points_to_lines(df, line_length=10):
 
 
 def postprocessing_bottom_lines(horizontal_lines: list, avg_movement) -> list:
+    # lines from the registered background need no outlier removal nor smoothing
+    if isinstance(horizontal_lines, RegisteredLines):
+        return list(horizontal_lines)
+
     # get the intersection points
     intersection_points = get_relevant_points(horizontal_lines)
 

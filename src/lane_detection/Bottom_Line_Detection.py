@@ -3,6 +3,7 @@ import math
 import cv2
 import numpy as np
 
+from lane_detection.Foul_Line import find_foul_lines
 from utility.Parallel import map_frames
 
 """ get the edges from the frame (extract only brown and rose) using Canny and with the otsu threshold"""
@@ -121,8 +122,12 @@ def bottom_detection(frame):
     return horizontal_line
 
 
-"""Get the bottom lines of the video"""
+"""Get the bottom lines of the video, followed from the registered background; the raw
+per-frame detections if nothing can be found there"""
 
 
 def get_bottom_lines(cap) -> list:
+    lines = find_foul_lines(cap, bottom_detection)
+    if lines is not None:
+        return lines
     return map_frames(cap, lambda _, frame: bottom_detection(frame))

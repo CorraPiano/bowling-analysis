@@ -25,7 +25,7 @@ from trajectory.Trajectory_on_reconstruction_deformed import (
 )
 
 from spin.Detection import process_spin
-from spin.Post_processing import spin_post_processing
+from spin.Post_processing import SPEED_AND_AXIS, spin_post_processing
 from spin.Video_creation import spin_video_creation
 
 from utility.Final_video_creation import create_final_video
@@ -195,8 +195,15 @@ def run_reconstruction_and_trajectory(input_path):
 
 
 def run_spin_analysis(input_path):
-    process_spin(input_path, BALL_LOWER_COORD_CLEAN_PATH, ROTATION_DATA_PATH)
-    spin_post_processing(input_path, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH)
+    process_spin(
+        input_path,
+        BALL_LOWER_COORD_CLEAN_PATH,
+        ROTATION_DATA_PATH,
+        raw_csv_path=BALL_COORD_PATH,
+    )
+    result = spin_post_processing(
+        input_path, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH
+    )
     spin_video_creation(
         input_path,
         VIDEO_SPHERE_RAW_PATH,
@@ -206,7 +213,16 @@ def run_spin_analysis(input_path):
 
     spin_web = str(out_dir / "spin_web.mp4")
     reencode_for_web(VIDEO_SPHERE_PATH, spin_web)
-    return spin_web
+    return spin_web, result
+
+
+def show_spin_result(result):
+    """Say in words what was measured and what was not."""
+    state, message = result
+    if state == SPEED_AND_AXIS:
+        st.info(message)
+    else:
+        st.warning(message)
 
 
 def run_final_video(lane_vid, traj_vid, spin_vid):
@@ -246,6 +262,7 @@ def main():
         "traj_on_video",
         "deformed_csv",
         "spin_vid_web",
+        "spin_result",
         "final_vid_web",
     ):
         st.session_state.setdefault(key, None)
@@ -321,14 +338,17 @@ def main():
             st.info("Run reconstruction & trajectory first.")
         elif not st.session_state.spin_vid_web:
             if st.button("Run Spin Analysis"):
-                spin_web = run_spin_analysis(st.session_state.input_path)
+                spin_web, result = run_spin_analysis(st.session_state.input_path)
                 st.session_state.spin_vid_web = spin_web
+                st.session_state.spin_result = result
                 st.success("✅ Spin analysis complete.")
+                show_spin_result(result)
         else:
             # st.video(st.session_state.spin_vid_web)
             display_video_with_max_height(
                 st.session_state.spin_vid_web, max_height_px=400
             )
+            show_spin_result(st.session_state.spin_result)
 
     # 6️⃣ Final Video
     with st.expander("6️⃣ Final Video"):

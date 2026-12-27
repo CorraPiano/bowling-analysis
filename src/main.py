@@ -249,7 +249,12 @@ if __name__ == "__main__":
     # ===============================================================================
     # SPIN
     # ===============================================================================
-    process_spin(INPUT_VIDEO_PATH, BALL_LOWER_COORD_CLEAN_PATH, ROTATION_DATA_PATH)
+    process_spin(
+        INPUT_VIDEO_PATH,
+        BALL_LOWER_COORD_CLEAN_PATH,
+        ROTATION_DATA_PATH,
+        raw_csv_path=BALL_COORD_PATH,
+    )
     spin_post_processing(INPUT_VIDEO_PATH, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH)
     spin_video_creation(
         INPUT_VIDEO_PATH,

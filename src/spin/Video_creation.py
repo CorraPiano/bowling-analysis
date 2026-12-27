@@ -4,6 +4,14 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from spin.Post_processing import (
+    AXES,
+    NOTHING,
+    SPEED_AND_AXIS,
+    measured_state,
+    read_rotations,
+)
+
 # ==============================================================================
 #                                   CONSTANTS
 # ==============================================================================
@@ -16,7 +24,7 @@ CROP = (slice(0, 700), slice(80, 820))  # rows and columns kept in the final vid
 BACKGROUND = (133, 219, 255)  # light brown (BGR)
 RED = (0, 0, 255)
 ARROW_SCALE = 0.02  # length of the arrow, in radii per rad/s
-AXES = ["x_axis", "y_axis", "z_axis"]
+GREY = (150, 150, 150)  # ball whose rotation cannot be shown
 
 # ==============================================================================
 #                                   RENDERING
@@ -66,12 +74,27 @@ class SphereRenderer:
         area[:] = np.clip(ball + area * (1 - self.alpha), 0, 255)
 
 
-def draw_label(image: np.ndarray, text: str):
-    font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 2.0, 4
+def draw_text(image: np.ndarray, text: str, bottom: int, scale: float, thickness: int):
+    """Horizontally centred text. Returns its box (left, top, right, bottom)."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
     (w, h), _ = cv2.getTextSize(text, font, scale, thickness)
-    x, y = CENTER[0] - w // 2, 128
-    cv2.putText(image, text, (x, y), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
-    cv2.rectangle(image, (x - 22, y - h - 22), (x + w + 22, y + 26), (0, 0, 0), 4)
+    x = CENTER[0] - w // 2
+    cv2.putText(image, text, (x, bottom), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
+    return x, bottom - h, x + w, bottom
+
+
+def draw_label(image: np.ndarray, text: str):
+    """Angular velocity, in a box above the ball."""
+    left, top, right, bottom = draw_text(image, text, 128, 2.0, 4)
+    cv2.rectangle(image, (left - 22, top - 22), (right + 22, bottom + 26), (0, 0, 0), 4)
+
+
+def draw_unknown_ball(image: np.ndarray, note: str):
+    """Still ball without pattern and arrow: nothing in it can be read as a rotation axis."""
+    cv2.circle(image, CENTER, RADIUS, GREY, -1, cv2.LINE_AA)
+    cv2.circle(image, CENTER, RADIUS, (0, 0, 0), 3, cv2.LINE_AA)
+    draw_text(image, "?", CENTER[1] + 66, 6.0, 14)
+    draw_text(image, note, CENTER[1] + RADIUS + 62, 1.7, 4)
 
 
 def draw_arrow(image: np.ndarray, pole: np.ndarray, angular_velocity: float):
@@ -85,32 +108,33 @@ def draw_arrow(image: np.ndarray, pole: np.ndarray, angular_velocity: float):
 
 def sphere_frames(df: pd.DataFrame, fps: float):
     """
-    Yield an image for each row. Where the spin is unknown the ball is still, with the
-    axis of the closest known row.
+    Yield an image for each row, that shows only what was measured: the rotating ball with its
+    axis, the speed alone, or nothing.
     """
     background = np.full((SIZE, SIZE, 3), BACKGROUND, np.uint8)
-    known = df["angle"].notna() & df[AXES].notna().all(axis=1)
-    if not known.any():
-        draw_label(background, "N/D rad/s")
-        for _ in range(len(df)):
-            yield background
-        return
-
+    state = measured_state(df)
+    axes, angles = df[AXES].to_numpy(float), df["angle"].to_numpy(float)
+    turned = np.cumsum(np.where(state == SPEED_AND_AXIS, angles, 0.0))
     renderer = SphereRenderer()
-    filled = df[[*AXES, "angle"]].ffill().bfill().to_numpy(float)
-    turned = np.cumsum(np.where(known, filled[:, 3], 0.0))
 
     def render(i):
-        *axis, angle = filled[i]
-        # the ball turns around the axis, whose opposite end is the one usually visible
-        pole = -np.array(axis) / max(np.linalg.norm(axis), 1e-9)
         image = background.copy()
-        if pole[2] < 0:  # the pole is behind the ball
-            draw_arrow(image, pole, angle * fps)
-        renderer.draw(image, pole, turned[i])
-        if pole[2] >= 0:
-            draw_arrow(image, pole, angle * fps)
-        draw_label(image, f"{angle * fps:.1f} rad/s" if known.iloc[i] else "N/D rad/s")
+        if state[i] == NOTHING:
+            draw_unknown_ball(image, "spin not measured")
+            draw_label(image, "N/D rad/s")
+            return image
+        velocity = angles[i] * fps
+        if state[i] == SPEED_AND_AXIS:
+            # the ball turns around the axis, whose opposite end is the one usually visible
+            pole = -axes[i] / max(np.linalg.norm(axes[i]), 1e-9)
+            if pole[2] < 0:  # the pole is behind the ball
+                draw_arrow(image, pole, velocity)
+            renderer.draw(image, pole, turned[i])
+            if pole[2] >= 0:
+                draw_arrow(image, pole, velocity)
+        else:
+            draw_unknown_ball(image, "axis not measured")
+        draw_label(image, f"{velocity:.1f} rad/s")
         return image
 
     batch = 32  # images kept in memory
@@ -130,7 +154,7 @@ def spin_video_creation(video_path, sphere_path, output_path, input_data_path):
     fps = cap.get(cv2.CAP_PROP_FPS)
     cap.release()
 
-    df = pd.read_csv(input_data_path)
+    df = read_rotations(input_data_path)
     rows, columns = CROP
     cropped_size = (columns.stop - columns.start, rows.stop - rows.start)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")

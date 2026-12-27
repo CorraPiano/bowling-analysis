@@ -22,11 +22,13 @@ https://github.com/user-attachments/assets/69ed840a-b4c7-4e7b-ab15-2530a4a06a34
 ## Techniques Used
 
 - Lines and ball detection using OpenCV
-- Small neural network (MobileNetV3-Small, trained on synthetic lanes, run on CPU through OpenCV) to find the foul line and to check the lateral borders
+- Small neural network (MobileNetV3-Small, trained on synthetic lanes, run on CPU through OpenCV) to find the borders of the lane and the foul line
 - Frame extraction and video preprocessing
 - Lane and background segmentation
 - 3D trajectory reconstruction
-- Ball tracking driven by the lane geometry and the contrast along the contour
+- Camera motion estimated once for the whole video, so that the lane stays fixed on the scene
+- Ball tracking on the whole video: candidates from shape and motion in every frame, then the
+  one path that moves like a ball rolling to the pins, measured again along the contour
 - Spin estimation by registration of the whole ball texture on a sphere (no optical flow, no neural networks)
 - Visualization and result compilation
 
@@ -126,9 +128,11 @@ known rotation.
 
 ## Known limits
 
-- The lane must be roughly centred, with its four borders visible, wood-coloured and well
-  lit. On videos from other bowling alleys the lane detection is the weakest stage: check
-  the lane drawn on the output video before trusting the results.
+- The camera must be behind the bowler, with the lane visible from the foul line to the pins.
+  Check the lane drawn on the output video before trusting the results.
+- If nothing moves on the lane like a ball the program says so and gives no trajectory. When
+  the ball is hidden by the bowler up to the pins the trajectory stops where it disappears.
+- Near the pins the trajectory can end one or two metres early.
 - The spin needs a ball with a visible pattern. If the texture is not clear enough a
   warning is printed; the `quality` column of the rotation data gives the correlation of
   each frame.

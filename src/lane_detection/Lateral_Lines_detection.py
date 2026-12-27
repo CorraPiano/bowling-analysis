@@ -1,27 +1,19 @@
-"""Detection of the two lateral borders of the lane.
+"""Detection of the two lateral borders of the lane without the network (lane_model), for
+when it is missing or sees no lane.
 
 The camera can pan and the bowler can hide a border, so the lines are not searched frame
-by frame. The frames are registered to a reference one, their median gives a background
-without bowler and ball, and the borders are found there once and mapped back to every
-frame. In the background:
+by frame but once, in the background: the median of the frames registered on the reference
+one (Camera_Motion), without bowler and ball. In the background:
   1. all the lane and gutter lines converge to a vanishing point;
   2. the floor is resampled so that the lines through that point become columns;
   3. the borders are the pair of columns around the frame centre that encloses a uniform
      surface (the wood), differs from what is just outside (the gutters) and has a width
      compatible with the lane.
-A small network (lane_model) then checks the pair and replaces a border that it sees
-elsewhere while agreeing on the other one, typically a border hidden by the bowler.
 """
-
-from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 
-from lane_detection import lane_model
-from utility.Parallel import map_frames
-
-SAMPLES = 21  # frames used to build the background
 ROWS = 240  # rows of the rectified floor
 # rows of the floor, as fractions of the distance from the vanishing point to the foul line
 FLOOR = (0.45, 0.98)
@@ -29,61 +21,6 @@ FLOOR = (0.45, 0.98)
 # that is lane width / camera height
 WIDTH_RATIO = (0.4, 1.4)
 RIM = 0.06  # widest rim of the gutter, in the same units
-# network check: largest disagreement (pixels at 1920 width) between two borders that agree,
-# lowest confidence of a network border, search window around it (columns of the floor)
-AGREE = 45
-CONFIDENCE = 0.4
-SNAP = 30
-
-
-""" Keypoints (full resolution coordinates) and descriptors of a frame"""
-
-
-def frame_features(frame):
-    small = cv2.resize(frame, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    keypoints, descriptors = cv2.ORB_create(nfeatures=1000).detectAndCompute(gray, None)
-    return np.float32([k.pt for k in keypoints]).reshape(-1, 2) * 2, descriptors
-
-
-""" Homography from a frame to the reference one, None if it cannot be trusted"""
-
-
-def register(features, reference, frame_size):
-    points, descriptors = features
-    ref_points, ref_descriptors = reference
-    if descriptors is None or ref_descriptors is None:
-        return None
-
-    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(
-        descriptors, ref_descriptors
-    )
-    if len(matches) < 20:
-        return None
-    homography, inliers = cv2.findHomography(
-        points[[m.queryIdx for m in matches]],
-        ref_points[[m.trainIdx for m in matches]],
-        cv2.RANSAC,
-        4.0,
-    )
-    if homography is None or inliers.sum() < 20:
-        return None
-
-    # the camera only pans or zooms a little: reject implausible transformations
-    width, height = frame_size
-    corners = np.float32([[0, 0], [width, 0], [width, height], [0, height]])
-    moved = cv2.perspectiveTransform(corners[None], homography)[0]
-    if np.abs(moved - corners).max() > 0.5 * width:
-        return None
-    return homography
-
-
-""" Apply a homography to a list of points"""
-
-
-def transform(points, homography):
-    points = np.float64(points).reshape(1, -1, 2)
-    return cv2.perspectiveTransform(points, homography)[0]
 
 
 """ Long segments of the image that can be lane or gutter borders"""
@@ -338,177 +275,3 @@ def find_lane(background, foul_y, centre_x):
             points.append((vx + (u - vx) * s, vy + s * depth))
         lines.append(points)
     return lines
-
-
-""" x of the line through two points at the height y"""
-
-
-def x_at_height(line, y):
-    (x1, y1), (x2, y2) = line
-    return x1 + (x2 - x1) * (y - y1) / (y2 - y1 + 1e-9)
-
-
-""" The two borders seen by the network. The background is shifted so that the lane found
-    by the classic search is in the middle, where the network expects the lane to measure"""
-
-
-def network_borders(model, background, lane, foul_y):
-    height, width = background.shape[:2]
-    centre = sum(x_at_height(line, foul_y) for line in lane) / 2
-    shift = float(np.clip(width / 2 - centre, -0.25 * width, 0.25 * width))
-    moved = cv2.warpAffine(
-        background,
-        np.float32([[1, 0, shift], [0, 1, 0]]),
-        (width, height),
-        borderMode=cv2.BORDER_REFLECT_101,
-    )
-    heat = lane_model.predict(model, [moved])[0]
-    found = lane_model.lines_from_heat(heat, (width, height))
-    return [
-        (None, 0.0)
-        if found[side] is None
-        else (np.array(found[side]) - [shift, 0], found["score"][side])
-        for side in ("left", "right")
-    ]
-
-
-""" Move a border of the network onto the closest strong edge of the floor"""
-
-
-def snap_to_edge(background, line, foul_y):
-    height, width = background.shape[:2]
-    gray = cv2.cvtColor(background, cv2.COLOR_BGR2GRAY)
-    vx, vy = find_vanishing_point(find_segments(gray, foul_y), foul_y, width)
-    depth = foul_y - vy
-    columns = np.arange(-int(0.3 * width), int(1.3 * width), dtype=float)
-    floor, inside, scale = rectify_floor(background, (vx, vy), foul_y, columns)
-
-    s = 0.85  # compare in the lower part of the floor, where the border is sharpest
-    column = vx + (x_at_height(line, vy + s * depth) - vx) / s - columns[0]
-    column = int(round(column))
-    low, high = max(column - SNAP, 3), min(column + SNAP + 1, len(columns) - 3)
-    if high - low < 5:
-        return line
-
-    lab = cv2.cvtColor(floor, cv2.COLOR_BGR2LAB).astype(np.float32)
-    gradient = cv2.Sobel(cv2.GaussianBlur(lab, (5, 5), 1), cv2.CV_32F, 1, 0)
-    edge = np.linalg.norm(np.median(gradient, axis=0), axis=1)[low:high]
-    edge = edge * np.exp(-(((np.arange(low, high) - column) / SNAP) ** 2))
-
-    intercept, slope = refine_border(floor, inside, scale, low + int(np.argmax(edge)))
-    return [
-        (vx + (columns[0] + intercept + slope * t - vx) * t, vy + t * depth)
-        for t in (0.5, 1.0)
-    ]
-
-
-""" Cross-check the borders with the network. It only replaces a border when it agrees
-    with the classic search on the other one, so that both are looking at the same lane"""
-
-
-def check_with_network(background, lane, foul_y):
-    model = lane_model.load_model()
-    if model is None:
-        return lane
-
-    network = network_borders(model, background, lane, foul_y)
-    if any(line is None for line, _ in network):
-        return lane
-    limit = AGREE * background.shape[1] / 1920
-    heights = (lane[0][0][1], foul_y)
-    agree = [
-        max(abs(x_at_height(line, y) - x_at_height(classic, y)) for y in heights)
-        <= limit
-        for (line, _), classic in zip(network, lane)
-    ]
-
-    checked = list(lane)
-    for i, (line, score) in enumerate(network):
-        if not agree[i] and agree[1 - i] and score > CONFIDENCE:
-            checked[i] = snap_to_edge(background, line, foul_y)
-            print(("Left", "Right")[i], "border taken from the network")
-    return checked
-
-
-""" Homography of every frame to the middle one; frames that cannot be registered are
-    interpolated from their neighbours"""
-
-
-def register_video(features, frame_size):
-    reference = features[len(features) // 2]
-    with ThreadPoolExecutor() as pool:
-        found = list(
-            pool.map(lambda f: register(f, reference, frame_size), features)
-        )
-    index = [i for i, h in enumerate(found) if h is not None]
-    if not index:
-        return [np.eye(3)] * len(features)
-
-    values = np.array([found[i].ravel() / found[i][2, 2] for i in index])
-    frames = np.arange(len(features))
-    columns = [np.interp(frames, index, values[:, c]) for c in range(9)]
-    return list(np.stack(columns, axis=1).reshape(-1, 3, 3))
-
-
-""" Background of the video (median of the registered frames), the frames it is made of,
-    the homography of every frame and the foul line and frame centre in its coordinates"""
-
-
-def build_background(cap, bottom_lines):
-    n_frames = len(bottom_lines)
-    step = max(n_frames // SAMPLES, 1)  # the background frames span the whole video
-
-    def read(i, frame):
-        sample = frame if i % step == 0 else None
-        return frame_features(frame), sample, (frame.shape[1], frame.shape[0])
-
-    frames = map_frames(cap, read, max_frames=n_frames)
-    if not frames:
-        return None
-    width, height = frames[0][2]
-    homographies = register_video([f[0] for f in frames], (width, height))
-
-    samples = [
-        cv2.warpPerspective(
-            sample, homography, (width, height), borderMode=cv2.BORDER_REPLICATE
-        )
-        for (_, sample, _), homography in zip(frames, homographies)
-        if sample is not None
-    ]
-    background = np.median(np.stack(samples), axis=0).astype(np.uint8)
-
-    # foul line and frame centre in the coordinates of the reference frame
-    foul_points = []
-    for (x1, y1, x2, y2), homography in zip(bottom_lines, homographies):
-        if x1 != x2:
-            y = y1 + (y2 - y1) * (width / 2 - x1) / (x2 - x1)
-            if 0.3 * height < y <= 1.05 * height:
-                foul_points.append(transform((width / 2, y), homography)[0])
-    if foul_points:
-        centre_x, foul_y = np.median(foul_points, axis=0)
-    else:
-        centre_x, foul_y = width / 2, 0.88 * height
-
-    return background, samples, homographies, centre_x, foul_y
-
-
-""" Get the lateral lines from the video"""
-
-
-def get_lateral_lines(cap, bottom_lines):
-    built = build_background(cap, bottom_lines)
-    if built is None:
-        return [], []
-    background, samples, homographies, centre_x, foul_y = built
-    width, height = background.shape[1], background.shape[0]
-
-    lane = find_lane(background, foul_y, centre_x)
-    lane = check_with_network(background, lane, foul_y)
-
-    # map the borders back to every frame
-    inverses = [np.linalg.inv(h) for h in homographies]
-    left_lines, right_lines = (
-        [transform(points, inverse).ravel().tolist() for inverse in inverses]
-        for points in lane
-    )
-    return left_lines, right_lines

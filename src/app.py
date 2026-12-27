@@ -3,20 +3,12 @@ import tempfile
 import shutil
 import subprocess
 import cv2
+import pandas as pd
 from pathlib import Path
 import base64
 
-from lane_detection.Background_Motion import estimate_background_motion
-from lane_detection.Bottom_Line_Detection import get_bottom_lines
-from lane_detection.Bottom_Line_Postprocessing import postprocessing_bottom_lines
-from lane_detection.Lateral_Lines_detection import get_lateral_lines
-from lane_detection.Lateral_Lines_Postprocessing import postprocessing_lateral_lines
-from lane_detection.Upper_Line_Detection import get_upper_lines
-from lane_detection.Upper_Line_Postprocessing import (
-    postprocessing_upper_lines,
-    publish_csv_lane_points,
-    generate_video_lines,
-)
+from lane_detection.Lane_Detection import detect_lane
+from lane_detection.Lane_Output import generate_video_lines, publish_csv_lane_points
 
 from ball_detection.Detection import process_video_with_roi
 from ball_detection.Post_processing_outliers import process_data
@@ -134,17 +126,9 @@ def display_video_with_max_height(path: str, max_height_px: int = 400):
 
 
 def run_lane_detection(input_path):
-    cap = cv2.VideoCapture(input_path)
-    avg_motion = estimate_background_motion(cap)
-    bottom_raw = get_bottom_lines(cap)
-    bottom = postprocessing_bottom_lines(bottom_raw, avg_motion)
-    left_raw, right_raw = get_lateral_lines(cap, bottom)
-    left, right = postprocessing_lateral_lines(
-        left_raw, right_raw, avg_motion, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    )
-    upper_raw = get_upper_lines(cap, TEMPLATE_PIN_PATH, bottom, left, right)
-    pts = postprocessing_upper_lines(cap, bottom, left, right, upper_raw, avg_motion)
+    pts = detect_lane(input_path, TEMPLATE_PIN_PATH)
 
+    cap = cv2.VideoCapture(input_path)
     generate_video_lines(cap, VIDEO_LANE_DETECTION_PATH, pts)
     publish_csv_lane_points(LANE_POINTS_PATH, pts)
 
@@ -299,9 +283,15 @@ def main():
                 ball_web, clean_csv = run_ball_detection(
                     st.session_state.input_path, st.session_state.lane_csv
                 )
-                st.session_state.ball_vid_web = ball_web
-                st.session_state.ball_csv_clean = clean_csv
-                st.success("✅ Ball detection complete.")
+                if pd.read_csv(clean_csv)["x"].notna().any():
+                    st.session_state.ball_vid_web = ball_web
+                    st.session_state.ball_csv_clean = clean_csv
+                    st.success("✅ Ball detection complete.")
+                else:
+                    st.error(
+                        "The ball was not found. Check that the lane is right in the "
+                        "video above, and that it is visible from the foul line to the pins."
+                    )
         else:
             st.video(st.session_state.ball_vid_web)
             # display_video_with_max_height(st.session_state.ball_vid_web, max_height_px=400)

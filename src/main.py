@@ -1,17 +1,8 @@
 from pathlib import Path
 import cv2
 
-from lane_detection.Background_Motion import estimate_background_motion
-from lane_detection.Bottom_Line_Detection import get_bottom_lines
-from lane_detection.Bottom_Line_Postprocessing import postprocessing_bottom_lines
-from lane_detection.Lateral_Lines_Postprocessing import postprocessing_lateral_lines
-from lane_detection.Lateral_Lines_detection import get_lateral_lines
-from lane_detection.Upper_Line_Detection import get_upper_lines
-from lane_detection.Upper_Line_Postprocessing import (
-    postprocessing_upper_lines,
-    publish_csv_lane_points,
-    generate_video_lines,
-)
+from lane_detection.Lane_Detection import detect_lane
+from lane_detection.Lane_Output import generate_video_lines, publish_csv_lane_points
 
 from ball_detection.Detection import process_video_with_roi
 from ball_detection.Post_processing_outliers import process_data
@@ -203,20 +194,8 @@ if __name__ == "__main__":
         / "other_video"
         / f"Recording_normalized_{VIDEO_NUM}.mp4",
     )
+    points_df = detect_lane(INPUT_VIDEO_PATH, TEMPLATE_PIN_PATH)
     cap = cv2.VideoCapture(INPUT_VIDEO_PATH)
-    avg_motion = estimate_background_motion(cap)
-    bottom_lines_raw = get_bottom_lines(cap)
-    bottom_lines = postprocessing_bottom_lines(bottom_lines_raw, avg_motion)
-    left_lines_raw, right_lines_raw = get_lateral_lines(cap, bottom_lines)
-    left_lines, right_lines = postprocessing_lateral_lines(
-        left_lines_raw, right_lines_raw, avg_motion, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    )
-    upper_lines_raw = get_upper_lines(
-        cap, TEMPLATE_PIN_PATH, bottom_lines, left_lines, right_lines
-    )
-    points_df = postprocessing_upper_lines(
-        cap, bottom_lines, left_lines, right_lines, upper_lines_raw, avg_motion
-    )
     generate_video_lines(cap, VIDEO_LANE_DETECTION_PATH, points_df)
     publish_csv_lane_points(LANE_POINTS_PATH, points_df)
 

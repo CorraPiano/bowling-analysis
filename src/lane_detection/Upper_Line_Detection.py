@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from utility.Parallel import map_frames
+from lane_detection.lane_model import x_on
 
 """
 The upper line is the pin base, found by looking for the row of standing pins: several
@@ -14,90 +14,28 @@ TEMPLATE_PIN_ROWS = 142 / 152  # rows of the template covered by the pin
 TEMPLATE_BASE_ROW = 143 / 152  # row of the template where the pin rests
 FAR_TO_NEAR = (0.12, 0.65)  # possible lane width at the pins over the one at the foul line
 
-PIN_HEIGHT = 40  # height in pixels of the resized pins, when the lateral lines are usable
-FREE_PIN_HEIGHT = 24  # the same, for the search over the whole frame
-FREE_LANE_WIDTHS = (0.07, 0.25)  # lane width at the pins over the frame width
+PIN_HEIGHT = 40  # height in pixels of the resized pins
 
 MIN_PEAK = 0.45  # minimum correlation of a single pin
 MIN_ROW_SCORE = 1.2  # minimum score of a row of pins (about three clear pins)
-GOOD_ROW_SCORE = 2.5  # below this score, also search outside the lines
+GOOD_ROW_SCORE = 2.0  # score of a row that is clearly visible (about five clear pins)
 
 
-""" Compute the determinant """
+"""Describe a lane, None if its borders do not converge going away from the camera."""
 
 
-def det(a, b):
-    return a[0] * b[1] - a[1] * b[0]
-
-
-""" Get the intersection point of two lines"""
-
-
-def get_intersection(line_1, line_2):
-    xdiff = (line_1[0] - line_1[2], line_2[0] - line_2[2])
-    ydiff = (line_1[1] - line_1[3], line_2[1] - line_2[3])
-
-    div = det(xdiff, ydiff)
-    if div == 0:
-        return None
-
-    d = (
-        det((line_1[0], line_1[1]), (line_1[2], line_1[3])),
-        det((line_2[0], line_2[1]), (line_2[2], line_2[3])),
-    )
-    x = int(det(d, xdiff) / div)
-    y = int(det(d, ydiff) / div)
-    return x, y
-
-
-"""Check that a line exists, is finite and is not parallel to the given axis."""
-
-
-def is_valid_line(line, vertical=True):
-    try:
-        x1, y1, x2, y2 = (float(v) for v in line)
-    except (TypeError, ValueError):
-        return False
-    if not np.isfinite([x1, y1, x2, y2]).all():
-        return False
-    # a lateral line must cross the rows, the bottom line must cross the columns
-    return y1 != y2 if vertical else x1 != x2
-
-
-"""Describe the lane given by the three lines, None if they do not make sense."""
-
-
-def get_lane_geometry(bottom_line, left_line, right_line):
-    if not (
-        is_valid_line(bottom_line, vertical=False)
-        and is_valid_line(left_line)
-        and is_valid_line(right_line)
-    ):
-        return None
-
-    def x_at(line, y):
-        x1, y1, x2, y2 = (float(v) for v in line)
-        return x1 + (x2 - x1) * (y - y1) / (y2 - y1)
-
-    x1, y1, x2, y2 = (float(v) for v in bottom_line)
-    centre = (x_at(left_line, y1) + x_at(right_line, y1)) / 2
-    foul = y1 + (y2 - y1) * (centre - x1) / (x2 - x1)
-
-    width_near = x_at(right_line, foul) - x_at(left_line, foul)
-    width_far = x_at(right_line, foul - 100) - x_at(left_line, foul - 100)
+def get_lane_geometry(lane):
+    (_, y1), (_, y2) = lane["foul"]
+    foul = (y1 + y2) / 2
+    left, right = (lambda y, side=side: x_on(lane[side], y) for side in ("left", "right"))
+    width_near = right(foul) - left(foul)
+    width_far = right(foul - 100) - left(foul - 100)
     if width_near <= 0 or width_far >= width_near:
-        return None  # the lines do not converge going away from the camera
+        return None
 
     # row where the two lateral lines meet
     apex = foul - 100 * width_near / (width_near - width_far)
-
-    return {
-        "left": lambda y: x_at(left_line, y),
-        "right": lambda y: x_at(right_line, y),
-        "foul": foul,
-        "apex": apex,
-        "width": width_near,
-    }
+    return {"left": left, "right": right, "foul": foul, "apex": apex, "width": width_near}
 
 
 """Find the bases of the pins of one size inside a region of the frame."""
@@ -196,88 +134,33 @@ def search_in_lane(gray, template, geometry):
     return best_pin_row(np.vstack(found))
 
 
-"""Search the pins over the whole frame, when the lines are missing or wrong."""
+""" Height of the pin base at the lane centre"""
 
 
-def search_in_frame(gray, template, foul):
-    height, width = gray.shape
-    best = 0.0, None
-    lane_width = FREE_LANE_WIDTHS[0] * width
-    while lane_width <= FREE_LANE_WIDTHS[1] * width:
-        pin_height = PIN_TO_LANE_WIDTH * lane_width
-        pins = match_pins(
-            gray, template, (0, 0, width, foul), pin_height, FREE_PIN_HEIGHT
-        )
-        score, row = best_pin_row(
-            np.column_stack([pins, np.full(len(pins), pin_height)])
-        )
-        if score > best[0]:
-            best = score, row
-        lane_width *= 1.15
-    return best
-
-
-""" Compute the upper line in a single frame"""
-
-
-def compute_upper_line(frame, templates, bottom_line, left_line, right_line):
+def find_pin_height(views, template_path, lane):
     """
-    Return the pin base as a horizontal line [x1, y, x2, y], where x1 and x2 are the
-    lane edges estimated from the pins. y is NaN if no row of pins is visible.
+    The pins are searched between the borders of the lane, with the size they must have at
+    every distance, in some views of the scene. If they are not clearly visible the pin line
+    seen by the network is used, and if there is none the weak row of pins, if any.
     """
-    height, width = frame.shape[:2]
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-    geometry = get_lane_geometry(bottom_line, left_line, right_line)
-    score, row = 0.0, None
-    if geometry is not None:
-        score, row = search_in_lane(gray, templates[0], geometry)
-
-    if score < GOOD_ROW_SCORE:
-        foul = height
-        if is_valid_line(bottom_line, vertical=False):
-            middle = (float(bottom_line[1]) + float(bottom_line[3])) / 2
-            if 0.3 * height < middle < height:
-                foul = middle
-        free_score, free_row = search_in_frame(gray, templates[1], foul)
-        # leave the lane only for a clearly better row
-        if free_score > max(1.3 * score, MIN_ROW_SCORE):
-            score, row = free_score, free_row
-
-    if score < MIN_ROW_SCORE:
-        return [0, np.nan, width, np.nan]
-
-    y = int(round(float(np.median(row[:, 1]))))
-    # the outer pins are 914 mm apart, the lane is 1066 mm wide
-    centre = (row[:, 0].min() + row[:, 0].max()) / 2
-    half = (row[:, 0].max() - row[:, 0].min()) / 2 * 1066 / 914
-    half = max(half, row[0, 3])
-    return [int(centre - half), y, int(centre + half), y]
-
-
-""" Compute the upper lines from the bottom and lateral lines"""
-
-
-def get_upper_lines(cap, template_path, bottom_lines, left_lines, right_lines):
-    # get template
     template = cv2.imread(template_path, 0)  # 0 for the grayscale image
-    templates = []
-    for pin_height in (PIN_HEIGHT, FREE_PIN_HEIGHT):
-        factor = pin_height / (TEMPLATE_PIN_ROWS * template.shape[0])
-        templates.append(
-            cv2.resize(
-                template, (0, 0), fx=factor, fy=factor, interpolation=cv2.INTER_AREA
-            )
-        )
-
-    return map_frames(
-        cap,
-        lambda i, frame: compute_upper_line(
-            frame=frame,
-            templates=templates,
-            bottom_line=bottom_lines[i],
-            left_line=left_lines[i] if i < len(left_lines) else None,
-            right_line=right_lines[i] if i < len(right_lines) else None,
-        ),
-        max_frames=len(bottom_lines),
+    factor = PIN_HEIGHT / (TEMPLATE_PIN_ROWS * template.shape[0])
+    template = cv2.resize(
+        template, (0, 0), fx=factor, fy=factor, interpolation=cv2.INTER_AREA
     )
+    geometry = get_lane_geometry(lane)
+    if geometry is None:
+        return None
+
+    score, row = max(
+        (
+            search_in_lane(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY), template, geometry)
+            for view in views
+        ),
+        key=lambda found: found[0],
+    )
+    if score < GOOD_ROW_SCORE and lane.get("pins") is not None:
+        return lane["pins"]
+    if score < MIN_ROW_SCORE:
+        return None
+    return float(np.median(row[:, 1]))

@@ -1,6 +1,5 @@
 """Lane network: ImageNet MobileNetV3-Small encoder, light FPN decoder, 5 output maps."""
 
-import cv2
 import numpy as np
 import timm
 import torch

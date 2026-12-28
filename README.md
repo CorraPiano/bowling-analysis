@@ -169,9 +169,10 @@ Results:
 - Synthetic throws: speed declared reliable in 20 of 22, never wrong by more than 10 %; axis
   declared reliable in 17 of 22, wrong by more than 20 degrees in 1 (20.4). None of the 6 uniform
   balls was declared reliable.
-- Real throws not used to develop the method, with the spin measured by hand by two readers (7
-  throws): speed right in 4 and not measured in 3; axis right in 3 and not measured in 4. No
-  reliable value was wrong. In 9 more throws the spin could not be read by eye: the program gave
+- Real throws not used to develop the method (7 throws). The reference spin was obtained by following
+  marks on the ball frame by frame, in two separate readings made by AI agents, not by people. Speed
+  right in 4 and not measured in 3; axis right in 3 and not measured in 4. No reliable value was
+  wrong. In 9 more throws the spin could not be read by eye: the program gave
   a speed in 1 of them and an axis in none.
 
 ## Known limits
@@ -185,7 +186,7 @@ Results:
   is dark, small or blurred, the program says that the spin was not measured. This is normal.
 - Even when it is declared reliable, the axis has a typical error of 10-15 degrees.
 - A reliable value can still be wrong. On the throws used to develop the method the axis was off by
-  12-18 degrees in 3 of 11, with the right speed; a second reading by hand agreed with the program
+  12-18 degrees in 3 of 11, with the right speed; a second reading of the marks agreed with the program
   in the 2 that were read again.
 - Only speeds between 12 and 90 rad/s, and balls that roll away from the camera, can be measured.
   Slower balls are normally rejected. Much faster ones (above 95 rad/s, very rare) can be given half

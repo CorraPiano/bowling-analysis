@@ -3,20 +3,12 @@ import tempfile
 import shutil
 import subprocess
 import cv2
+import pandas as pd
 from pathlib import Path
 import base64
 
-from lane_detection.Background_Motion import estimate_background_motion
-from lane_detection.Bottom_Line_Detection import get_bottom_lines
-from lane_detection.Bottom_Line_Postprocessing import postprocessing_bottom_lines
-from lane_detection.Lateral_Lines_detection import get_lateral_lines
-from lane_detection.Lateral_Lines_Postprocessing import postprocessing_lateral_lines
-from lane_detection.Upper_Line_Detection import get_upper_lines
-from lane_detection.Upper_Line_Postprocessing import (
-    postprocessing_upper_lines,
-    publish_csv_lane_points,
-    generate_video_lines,
-)
+from lane_detection.Lane_Detection import detect_lane
+from lane_detection.Lane_Output import generate_video_lines, publish_csv_lane_points
 
 from ball_detection.Detection import process_video_with_roi
 from ball_detection.Post_processing_outliers import process_data
@@ -33,10 +25,11 @@ from trajectory.Trajectory_on_reconstruction_deformed import (
 )
 
 from spin.Detection import process_spin
-from spin.Post_processing import spin_post_processing
+from spin.Post_processing import SPEED_AND_AXIS, spin_post_processing
 from spin.Video_creation import spin_video_creation
 
 from utility.Final_video_creation import create_final_video
+from utility.Normalize_video import normalize_video
 
 
 # ─── Global variables ─────────────────────────────────────────────────────────────
@@ -133,15 +126,9 @@ def display_video_with_max_height(path: str, max_height_px: int = 400):
 
 
 def run_lane_detection(input_path):
-    cap = cv2.VideoCapture(input_path)
-    avg_motion = estimate_background_motion(cap)
-    bottom_raw = get_bottom_lines(cap)
-    bottom = postprocessing_bottom_lines(bottom_raw, avg_motion)
-    left_raw, right_raw = get_lateral_lines(cap, bottom)
-    left, right = postprocessing_lateral_lines(left_raw, right_raw, avg_motion)
-    upper_raw = get_upper_lines(cap, TEMPLATE_PIN_PATH, bottom, left, right)
-    pts = postprocessing_upper_lines(cap, bottom, left, right, upper_raw, avg_motion)
+    pts = detect_lane(input_path, TEMPLATE_PIN_PATH)
 
+    cap = cv2.VideoCapture(input_path)
     generate_video_lines(cap, VIDEO_LANE_DETECTION_PATH, pts)
     publish_csv_lane_points(LANE_POINTS_PATH, pts)
 
@@ -155,9 +142,9 @@ def run_ball_detection(input_path, lane_csv):
     process_video_with_roi(
         input_path, lane_csv, VIDEO_BALL_DETECTION_PATH, BALL_COORD_PATH
     )
-    process_data(BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
+    process_data(input_path, lane_csv, BALL_COORD_PATH, BALL_COORD_CLEAR_PATH)
     process_reconstruction(lane_csv, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH)
-    process_data_transformed(BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
+    process_data_transformed(input_path, BALL_COORD_TRANS_PATH, BALL_COORD_TRANS_CLEAR_PATH)
     trajectory_on_video(
         input_path,
         BALL_COORD_TRANS_CLEAR_PATH,
@@ -178,14 +165,10 @@ def run_ball_detection(input_path, lane_csv):
     return ball_web, BALL_COORD_CLEAR_PATH
 
 
-def run_reconstruction_and_trajectory(input_path, ball_csv_clean):
-    # reconstruction steps
-    process_reconstruction(
-        LANE_POINTS_PATH, BALL_COORD_CLEAR_PATH, BALL_COORD_TRANS_PATH
-    )
-    process_data_transformed(BALL_COORD_TRANS_PATH, ball_csv_clean)
+def run_reconstruction_and_trajectory(input_path):
+    # reconstruction steps (the lane coordinates come from the ball detection stage)
     process_reconstruction_deformed(
-        ball_csv_clean, BALL_COORD_DEFORMED_PATH, TEMPLATE_LANE_PATH
+        BALL_COORD_TRANS_CLEAR_PATH, BALL_COORD_DEFORMED_PATH, TEMPLATE_LANE_PATH
     )
 
     # trajectory steps
@@ -212,12 +195,14 @@ def run_reconstruction_and_trajectory(input_path, ball_csv_clean):
 
 
 def run_spin_analysis(input_path):
-    process_spin(input_path, BALL_LOWER_COORD_CLEAN_PATH, ROTATION_DATA_PATH)
-    spin_post_processing(
-        ROTATION_DATA_PATH,
-        ROTATION_DATA_PROCESSED_PATH,
-        BALL_LOWER_COORD_CLEAN_PATH,
+    process_spin(
         input_path,
+        BALL_LOWER_COORD_CLEAN_PATH,
+        ROTATION_DATA_PATH,
+        raw_csv_path=BALL_COORD_PATH,
+    )
+    result = spin_post_processing(
+        input_path, ROTATION_DATA_PATH, ROTATION_DATA_PROCESSED_PATH
     )
     spin_video_creation(
         input_path,
@@ -228,7 +213,16 @@ def run_spin_analysis(input_path):
 
     spin_web = str(out_dir / "spin_web.mp4")
     reencode_for_web(VIDEO_SPHERE_PATH, spin_web)
-    return spin_web
+    return spin_web, result
+
+
+def show_spin_result(result):
+    """Say in words what was measured and what was not."""
+    state, message = result
+    if state == SPEED_AND_AXIS:
+        st.info(message)
+    else:
+        st.warning(message)
 
 
 def run_final_video(lane_vid, traj_vid, spin_vid):
@@ -268,14 +262,20 @@ def main():
         "traj_on_video",
         "deformed_csv",
         "spin_vid_web",
+        "spin_result",
         "final_vid_web",
     ):
         st.session_state.setdefault(key, None)
 
     # 1️⃣ Upload
     uploaded = st.file_uploader("1️⃣ Upload recording", type=["mp4", "avi"])
-    if uploaded:
-        st.session_state.input_path = save_uploaded_video(uploaded)
+    # Streamlit reruns the script at every interaction: save each file only once
+    if uploaded and st.session_state.get("uploaded_id") != uploaded.file_id:
+        st.session_state.uploaded_id = uploaded.file_id
+        path = save_uploaded_video(uploaded)
+        st.session_state.input_path = normalize_video(
+            path, path.replace(".mp4", "_normalized.mp4")
+        )
 
     # 2️⃣ Lane Detection
     with st.expander("2️⃣ Lane Detection", expanded=True):
@@ -300,9 +300,15 @@ def main():
                 ball_web, clean_csv = run_ball_detection(
                     st.session_state.input_path, st.session_state.lane_csv
                 )
-                st.session_state.ball_vid_web = ball_web
-                st.session_state.ball_csv_clean = clean_csv
-                st.success("✅ Ball detection complete.")
+                if pd.read_csv(clean_csv)["x"].notna().any():
+                    st.session_state.ball_vid_web = ball_web
+                    st.session_state.ball_csv_clean = clean_csv
+                    st.success("✅ Ball detection complete.")
+                else:
+                    st.error(
+                        "The ball was not found. Check that the lane is right in the "
+                        "video above, and that it is visible from the foul line to the pins."
+                    )
         else:
             st.video(st.session_state.ball_vid_web)
             # display_video_with_max_height(st.session_state.ball_vid_web, max_height_px=400)
@@ -314,9 +320,7 @@ def main():
         elif not st.session_state.trajectory_vid_web:
             if st.button("Run Reconstruction + Trajectory"):
                 traj_web, traj_on_video, deformed_csv = (
-                    run_reconstruction_and_trajectory(
-                        st.session_state.input_path, st.session_state.ball_csv_clean
-                    )
+                    run_reconstruction_and_trajectory(st.session_state.input_path)
                 )
                 st.session_state.trajectory_vid_web = traj_web
                 st.session_state.deformed_csv = deformed_csv
@@ -334,14 +338,17 @@ def main():
             st.info("Run reconstruction & trajectory first.")
         elif not st.session_state.spin_vid_web:
             if st.button("Run Spin Analysis"):
-                spin_web = run_spin_analysis(st.session_state.input_path)
+                spin_web, result = run_spin_analysis(st.session_state.input_path)
                 st.session_state.spin_vid_web = spin_web
+                st.session_state.spin_result = result
                 st.success("✅ Spin analysis complete.")
+                show_spin_result(result)
         else:
             # st.video(st.session_state.spin_vid_web)
             display_video_with_max_height(
                 st.session_state.spin_vid_web, max_height_px=400
             )
+            show_spin_result(st.session_state.spin_result)
 
     # 6️⃣ Final Video
     with st.expander("6️⃣ Final Video"):
